@@ -1,3 +1,4 @@
+
 name: Build APK
 
 on:
@@ -8,30 +9,40 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - name: Tìm project (tự giải nén .zip nếu bạn upload file zip)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find and extract project
         id: find
         shell: bash
         run: |
           set -e
-          if [ -f package.json ] && [ -f capacitor.config.json ]; then
+
+          if [ -f package.json ]; then
             DIR="$PWD"
           else
             ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -n 1)
-            if [ -n "$ZIP" ]; then
-              echo "Giải nén: $ZIP"
-              mkdir -p "$RUNNER_TEMP/proj"
-              unzip -q "$ZIP" -d "$RUNNER_TEMP/proj"
-              SEARCH="$RUNNER_TEMP/proj"
-            else
-              SEARCH="$PWD"
+
+            if [ -z "$ZIP" ]; then
+              echo "::error::Không tìm thấy source ZIP"
+              exit 1
             fi
-            CFG=$(find "$SEARCH" -name capacitor.config.json -not -path '*/node_modules/*' -not -path '*/android/*' | head -n 1)
-            if [ -z "$CFG" ]; then echo "::error::Không tìm thấy project (capacitor.config.json)"; exit 1; fi
+
+            mkdir -p "$RUNNER_TEMP/proj"
+            unzip -q "$ZIP" -d "$RUNNER_TEMP/proj"
+
+            CFG=$(find "$RUNNER_TEMP/proj" -name capacitor.config.json -not -path '*/node_modules/*' | head -n 1)
+
+            if [ -z "$CFG" ]; then
+              echo "::error::Không tìm thấy capacitor.config.json"
+              exit 1
+            fi
+
             DIR=$(dirname "$CFG")
           fi
+
           echo "Project: $DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
@@ -44,17 +55,20 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Chấp nhận license Android SDK (runner đã có sẵn SDK)
-        shell: bash
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-
-      - name: Cài thư viện và build web
+      - name: Install dependencies
         working-directory: ${{ steps.find.outputs.dir }}
         run: |
           npm install --no-audit --no-fund
           npm run build
 
-      - name: Đồng bộ Capacitor
+      - name: Add Android platform if missing
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+      - name: Sync Android
         working-directory: ${{ steps.find.outputs.dir }}
         run: npx cap sync android
 
@@ -64,7 +78,8 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
-          name: bia3d-offline-apk
+          name: bida3d-offline-apk
           path: ${{ steps.find.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
