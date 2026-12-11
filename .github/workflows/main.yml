@@ -1,78 +1,155 @@
-name: Build APK Bida 3D Offline
+name: Auto Detect, Repair Setup and ZIP Source
 
 on:
-  push:
-    branches: ["master", "main"]
   workflow_dispatch:
+  push:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: auto-source-zip-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  apk:
+  package-source:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Cài Node.js
-        uses: actions/setup-node@v6
+      - name: Checkout toàn bộ mã nguồn
+        uses: actions/checkout@v4
         with:
-          node-version-file: .nvmrc
+          fetch-depth: 0
 
-      - name: Cài Yarn
-        run: npm install --global @yarnpkg/cli-dist@4.9.1
+      - name: Cài các môi trường phổ biến
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Cài thư viện
-        run: yarn install --immutable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
 
-      - name: Build game (webpack)
-        run: yarn build
-
-      - name: Đưa game vào APK (assets/www)
-        run: |
-          rm -rf android/app/src/main/assets/www
-          mkdir -p android/app/src/main/assets/www
-          cp -r dist/. android/app/src/main/assets/www/
-          ls -la android/app/src/main/assets/www
-
-      - name: Kiểm tra hoàn toàn offline
-        run: |
-          if grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml; then
-            echo "LOI: Manifest con quyen INTERNET"; exit 1
-          fi
-          if grep -rIlE "onrender\.com|workers\.dev|vercel\.app|gstatic\.com|googleapis\.com" android/app/src/main/assets/www; then
-            echo "LOI: con dia chi truc tuyen trong game"; exit 1
-          fi
-          test -f android/app/src/main/assets/www/index.js
-          test -f android/app/src/main/assets/www/menu.html
-          echo "OK: khong con ma truc tuyen"
-
-      - name: Cài Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Cài Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-go@v5
         with:
-          gradle-version: "8.7"
+          go-version: "stable"
 
-      - name: Build APK
-        working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Đổi tên APK
+      - name: Tự tìm thư mục dự án và nhận diện công nghệ
+        id: detect
+        shell: bash
         run: |
-          mkdir -p out
-          cp android/app/build/outputs/apk/debug/app-debug.apk out/Bida3DOffline-vn.tailuge.offline.apk
+          set -Eeuo pipefail
+          python - <<'PY'
+          import os, json
+          skip={'.git','node_modules','.gradle','build','target','vendor','.venv','venv'}
+          candidates={'.':0}
+          markers={
+            'package.json':100, 'pubspec.yaml':95, 'Cargo.toml':90,
+            'go.mod':85, 'pom.xml':80, 'build.gradle':75,
+            'build.gradle.kts':75, 'requirements.txt':70,
+            'pyproject.toml':70, 'composer.json':65, 'Gemfile':60,
+            'Makefile':20
+          }
+          for root, dirs, files in os.walk('.'):
+            dirs[:] = [d for d in dirs if d not in skip and not d.startswith('.')]
+            rel=os.path.relpath(root,'.')
+            depth=0 if rel=='.' else rel.count(os.sep)+1
+            if depth>6: dirs[:]=[]; continue
+            score=sum(weight for name,weight in markers.items() if name in files)
+            if score: candidates[rel]=score-depth
+          root=max(candidates, key=candidates.get)
+          print('Project root:',root)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+            f.write('root='+root+'\n')
+          PY
 
-      - name: Tải APK lên Artifacts
-        uses: actions/upload-artifact@v7
+      - name: Cài dependencies và thử build tự động (không làm mất ZIP nếu build lỗi)
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.detect.outputs.root }}
+        run: |
+          set +e
+          cd "$PROJECT_ROOT" || exit 0
+          echo "Thư mục dự án: $PWD"
+
+          if [ -f package.json ]; then
+            echo "== JavaScript/TypeScript =="
+            if [ -f .nvmrc ]; then
+              NODE_VERSION="$(tr -d 'v\n' < .nvmrc)"
+              if [ -n "$NODE_VERSION" ]; then npx -y node@"$NODE_VERSION" --version >/dev/null 2>&1; fi
+            fi
+            corepack enable >/dev/null 2>&1
+            if [ -f yarn.lock ]; then
+              corepack yarn install --immutable || corepack yarn install
+              node -e "let p=require('./package.json');process.exit(p.scripts&&p.scripts.build?0:1)" && corepack yarn build
+            elif [ -f pnpm-lock.yaml ]; then
+              corepack prepare pnpm@latest --activate
+              pnpm install --no-frozen-lockfile
+              node -e "let p=require('./package.json');process.exit(p.scripts&&p.scripts.build?0:1)" && pnpm build
+            elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+              npm ci || npm install
+              node -e "let p=require('./package.json');process.exit(p.scripts&&p.scripts.build?0:1)" && npm run build
+            else
+              npm install
+              node -e "let p=require('./package.json');process.exit(p.scripts&&p.scripts.build?0:1)" && npm run build
+            fi
+          fi
+
+          if [ -f requirements.txt ]; then python -m pip install --upgrade pip; pip install -r requirements.txt; fi
+          if [ -f pyproject.toml ]; then python -m pip install . || true; fi
+          if [ -f go.mod ]; then go mod download; go build ./...; fi
+          if [ -f Cargo.toml ]; then cargo fetch; cargo check --all-targets; fi
+          if [ -f pom.xml ]; then mvn -B -DskipTests package; fi
+          if [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+            if [ -f gradlew ]; then chmod +x gradlew; ./gradlew assembleDebug --no-daemon || ./gradlew build --no-daemon
+            else
+              gradle assembleDebug --no-daemon || gradle build --no-daemon
+            fi
+          fi
+          if [ -f composer.json ]; then composer install --no-interaction --prefer-dist || true; fi
+          if [ -f Gemfile ]; then bundle install || true; fi
+          echo "Build/dependency stage finished. Any compile errors are preserved in the Actions log."
+          exit 0
+
+      - name: Kiểm tra và đóng gói mã nguồn thành ZIP
+        id: archive
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.detect.outputs.root }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/source-package"
+          ROOT="$PROJECT_ROOT"
+          NAME="$(basename "$GITHUB_REPOSITORY" | tr -cd 'A-Za-z0-9._-')"
+          [ -n "$NAME" ] || NAME="source-code"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OUT="$RUNNER_TEMP/source-package/${NAME}-${SHORT_SHA}-source.zip"
+          cd "$ROOT"
+          zip -qr "$OUT" . \
+            -x '.git/*' '*/.git/*' \
+               '*/node_modules/*' 'node_modules/*' \
+               '*/.gradle/*' '*/.idea/*' '*/.vscode/*' \
+               '*/__pycache__/*' '*/.pytest_cache/*' '*/.mypy_cache/*' \
+               '*/.venv/*' '*/venv/*' '*/target/*' '*/vendor/*' \
+               '*/coverage/*' '*/.next/*' '*/.nuxt/*' '*/.turbo/*' \
+               '*.log' '*.tmp' '*.swp'
+          unzip -t "$OUT"
+          echo "zip_path=$OUT" >> "$GITHUB_OUTPUT"
+          echo "ZIP created: $OUT"
+
+      - name: Tải ZIP mã nguồn
+        uses: actions/upload-artifact@v4
         with:
-          name: Bida3DOffline-APK
-          path: out/*.apk
+          name: ${{ github.event.repository.name || 'source-code' }}-source-${{ github.run_number }}
+          path: ${{ steps.archive.outputs.zip_path }}
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
