@@ -1,4 +1,4 @@
-         name: Build Bida 3D Offline APK
+name: Build Bida 3D Offline APK
 
 on:
   workflow_dispatch:
@@ -16,155 +16,190 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-apk:
-    name: Build Android APK
+  build:
+    name: Build installable Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find source folder or extract uploaded ZIP
-        id: source
+      - name: Locate project or extract source ZIP
+        id: locate
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bida-source" "$RUNNER_TEMP/bida-diagnostics"
 
-          # Prefer an already-extracted project containing package.json and capacitor config.
-          PROJECT="$(find "$GITHUB_WORKSPACE" -type f -name package.json \
-            -not -path '*/node_modules/*' -printf '%h\n' | while read -r d; do
-              if [ -f "$d/capacitor.config.json" ]; then echo "$d"; break; fi
-            done)"
+          python3 <<'PY'
+          import os, sys, zipfile
+          from pathlib import Path
 
-          # If the repository contains only the source ZIP, extract it and search again.
-          if [ -z "${PROJECT:-}" ]; then
-            mkdir -p "$RUNNER_TEMP/source-zip"
-            FOUND_ZIP=""
-            while IFS= read -r -d '' f; do
-              FOUND_ZIP="$f"
-              break
-            done < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -print0)
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve() / "bida-source"
 
-            if [ -z "$FOUND_ZIP" ]; then
-              echo "::error::Không tìm thấy package.json/capacitor.config.json hoặc file ZIP source."
-              exit 1
-            fi
+          def is_project(folder):
+              return (folder / "package.json").is_file() and (folder / "capacitor.config.json").is_file()
 
-            python3 - "$FOUND_ZIP" "$RUNNER_TEMP/source-zip" <<'PY'
-          import sys, zipfile
-          archive, destination = sys.argv[1:]
-          with zipfile.ZipFile(archive) as z:
-              root = destination.rstrip("/") + "/"
-              for item in z.infolist():
-                  target = (root + item.filename).replace("\\", "/")
-                  import os
-                  if not os.path.realpath(target).startswith(os.path.realpath(destination) + os.sep):
-                      raise SystemExit("ZIP chứa đường dẫn không an toàn")
-              z.extractall(destination)
+          project = None
+          candidates = []
+          for package in workspace.rglob("package.json"):
+              if any(x in package.parts for x in ("node_modules", ".git")):
+                  continue
+              folder = package.parent
+              if is_project(folder):
+                  candidates.append(folder)
+          if candidates:
+              project = sorted(candidates, key=lambda p: (len(p.parts), str(p)))[0]
+
+          if project is None:
+              archives = sorted(workspace.rglob("*.zip"))
+              selected = None
+              for archive in archives:
+                  try:
+                      with zipfile.ZipFile(archive) as z:
+                          names = set(z.namelist())
+                          package_paths = [n for n in names if n.endswith("package.json")]
+                          for package_path in package_paths:
+                              prefix = package_path[:-len("package.json")]
+                              if prefix + "capacitor.config.json" in names:
+                                  selected = archive
+                                  break
+                  except (zipfile.BadZipFile, OSError):
+                      continue
+                  if selected:
+                      break
+
+              if selected is None:
+                  raise SystemExit("Không tìm thấy dự án (package.json + capacitor.config.json) hoặc ZIP source phù hợp.")
+
+              with zipfile.ZipFile(selected) as z:
+                  root = temp.resolve()
+                  for info in z.infolist():
+                      target = (temp / info.filename).resolve()
+                      if target != root and root not in target.parents:
+                          raise SystemExit("ZIP chứa đường dẫn không an toàn: " + info.filename)
+                  z.extractall(temp)
+
+              candidates = []
+              for package in temp.rglob("package.json"):
+                  if "node_modules" in package.parts:
+                      continue
+                  if is_project(package.parent):
+                      candidates.append(package.parent)
+              if not candidates:
+                  raise SystemExit("Đã giải nén ZIP nhưng không tìm thấy dự án Capacitor hợp lệ.")
+              project = sorted(candidates, key=lambda p: (len(p.parts), str(p)))[0]
+
+          print("Project:", project)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("project_dir=" + str(project) + "\n")
           PY
-            PROJECT="$(find "$RUNNER_TEMP/source-zip" -type f -name package.json \
-              -not -path '*/node_modules/*' -printf '%h\n' | while read -r d; do
-                if [ -f "$d/capacitor.config.json" ]; then echo "$d"; break; fi
-              done)"
-          fi
 
-          if [ -z "${PROJECT:-}" ]; then
-            echo "::error::ZIP không chứa dự án Capacitor hợp lệ (cần package.json và capacitor.config.json)."
-            exit 1
-          fi
-
-          echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
-          echo "Dự án được chọn: $PROJECT"
-          test -f "$PROJECT/yarn.lock" || test -f "$PROJECT/package-lock.json" || test -f "$PROJECT/package.json"
-
-      - name: Setup Node.js
+      - name: Install Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: ""
+          node-version: "22"
+          check-latest: true
 
-      - name: Setup Java 17
+      - name: Install Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
-      - name: Setup Android SDK
+      - name: Install Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK packages
+      - name: Accept licenses and install required SDK
         shell: bash
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
 
-      - name: Enable Corepack and prepare Yarn
-        working-directory: ${{ steps.source.outputs.project_dir }}
+      - name: Install Yarn 4 and project dependencies
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
         run: |
+          set -euo pipefail
+          node --version
+          npm --version
           corepack enable
           corepack prepare yarn@4.9.1 --activate
           yarn --version
 
-      - name: Install all locked JavaScript dependencies
-        working-directory: ${{ steps.source.outputs.project_dir }}
+          # Try the exact lockfile first. If the uploaded lockfile is stale,
+          # resolve package.json once instead of failing the entire build.
+          if ! yarn install --immutable --inline-builds 2>&1 | tee "$RUNNER_TEMP/bida-diagnostics/yarn-install-immutable.log"; then
+            echo "::warning::Lockfile không đồng bộ; thử cài dependency và cập nhật lockfile trong runner."
+            yarn install --inline-builds 2>&1 | tee "$RUNNER_TEMP/bida-diagnostics/yarn-install-fallback.log"
+          fi
+
+          test -x node_modules/.bin/webpack
+          test -x node_modules/.bin/cap
+
+      - name: Build game web assets
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f yarn.lock ]; then
-            yarn install --immutable
-          elif [ -f package-lock.json ]; then
-            npm ci
-          else
-            echo "::error::Thiếu yarn.lock/package-lock.json; không thể cài dependency tái lập."
-            exit 1
-          fi
+          yarn build 2>&1 | tee "$RUNNER_TEMP/bida-diagnostics/web-build.log"
+          test -s dist/index.html
+          test -s dist/game.html
 
-      - name: Build web game and local assets
-        working-directory: ${{ steps.source.outputs.project_dir }}
-        run: |
-          set -euo pipefail
-          if [ -f yarn.lock ]; then yarn build; else npm run build; fi
-          test -f dist/index.html
-
-      - name: Generate Android wrapper and sync Capacitor
-        working-directory: ${{ steps.source.outputs.project_dir }}
+      - name: Create and synchronize Android project
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
           if [ ! -d android ]; then
-            npx cap add android
+            ./node_modules/.bin/cap add android
           fi
-          npx cap sync android
-          test -f android/gradlew
+          ./node_modules/.bin/cap sync android 2>&1 | tee "$RUNNER_TEMP/bida-diagnostics/capacitor-sync.log"
+          test -s android/gradlew
+          test -s android/app/src/main/AndroidManifest.xml
 
-      - name: Enforce offline Android permissions
-        working-directory: ${{ steps.source.outputs.project_dir }}
+      - name: Apply offline Android manifest rules
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f scripts/disable-android-network.py ]; then
-            python3 scripts/disable-android-network.py
-          else
-            echo "::error::Thiếu scripts/disable-android-network.py trong source."
+          python3 scripts/disable-android-network.py
+          test -s android/app/src/main/AndroidManifest.xml
+
+      - name: Build debug APK with Gradle Wrapper
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          java -version
+          ./gradlew --version
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --max-workers=2 \
+            assembleDebug 2>&1 | tee "$RUNNER_TEMP/bida-diagnostics/gradle-build.log"
+
+      - name: Verify and stage APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK" ]; then
+            echo "::error::Gradle kết thúc nhưng không tạo ra app-debug.apk."
+            find android/app/build/outputs -maxdepth 6 -type f -print 2>/dev/null || true
             exit 1
           fi
-
-      - name: Build debug APK
-        working-directory: ${{ steps.source.outputs.project_dir }}/android
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
-
-      - name: Verify APK output
-        working-directory: ${{ steps.source.outputs.project_dir }}
-        run: |
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
           mkdir -p build-output
           cp "$APK" build-output/Bida-3D-Offline-debug.apk
           sha256sum build-output/Bida-3D-Offline-debug.apk
@@ -174,37 +209,44 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Bida-3D-Offline-APK
-          path: ${{ steps.source.outputs.project_dir }}/build-output/Bida-3D-Offline-debug.apk
+          path: ${{ steps.locate.outputs.project_dir }}/build-output/Bida-3D-Offline-debug.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Save diagnostics if build fails
+      - name: Collect build diagnostics
+        if: failure()
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bida-diagnostics/project"
+          for f in android/gradle/wrapper/gradle-wrapper.properties \
+                   android/gradle.properties \
+                   android/build.gradle \
+                   android/app/build.gradle \
+                   android/app/src/main/AndroidManifest.xml; do
+            if [ -f "$f" ]; then
+              mkdir -p "$RUNNER_TEMP/bida-diagnostics/project/$(dirname "$f")"
+              cp "$f" "$RUNNER_TEMP/bida-diagnostics/project/$f"
+            fi
+          done
+          if [ -d android/app/build/reports ]; then
+            cp -R android/app/build/reports "$RUNNER_TEMP/bida-diagnostics/project/"
+          fi
+          if [ -d android/build/reports ]; then
+            cp -R android/build/reports "$RUNNER_TEMP/bida-diagnostics/project/android-build-reports"
+          fi
+          {
+            echo "Node: $(node --version 2>&1 || true)"
+            echo "Java: $(java -version 2>&1 | head -n 1 || true)"
+            echo "Android SDK: ${ANDROID_HOME:-unset}"
+            echo "Project: $PWD"
+          } > "$RUNNER_TEMP/bida-diagnostics/environment.txt"
+
+      - name: Upload diagnostics when build fails
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: Bida-3D-Offline-Build-Diagnostics
-          path: |
-            ${{ steps.source.outputs.project_dir }}/android/**/*.log
-            ${{ steps.source.outputs.project_dir }}/android/**/build/reports/**
-            ${{ steps.source.outputs.project_dir }}/android/local.properties
-            ${{ runner.temp }}/source-zip/**
-          if-no-files-found: ignore
-          retention-days: 14
-     -type f \( -name settings.gradle -o -name settings.gradle.kts -o -name gradlew -o -name build.gradle -o -name build.gradle.kts \) -print 2>/dev/null || true
-            echo "=== APK OUTPUTS ==="
-            find "$GITHUB_WORKSPACE" -type f -name '*.apk' -print 2>/dev/null || true
-          } > diagnostics/failure-report.txt
-          if [[ -n "${ANDROID_DIR:-}" && -d "$ANDROID_DIR" ]]; then
-            find "$ANDROID_DIR" -type f \( -name '*.log' -o -name 'hs_err_pid*.log' \) -exec cp --parents {} diagnostics/ \; 2>/dev/null || true
-          fi
-
-      - name: Upload diagnostics (always)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Android-Build-Diagnostics-${{ github.run_number }}
-          path: |
-            diagnostics/**
-            out/**
+          path: ${{ runner.temp }}/bida-diagnostics/**
           if-no-files-found: warn
           retention-days: 14
