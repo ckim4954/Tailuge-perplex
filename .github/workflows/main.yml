@@ -1,244 +1,196 @@
-name: Android Auto Detect Build APK
+         name: Build Bida 3D Offline APK
 
 on:
   workflow_dispatch:
   push:
     branches: [main, master]
-  pull_request:
+    paths:
+      - "**"
+      - ".github/workflows/android-apk.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-apk-${{ github.ref }}
+  group: bida-android-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  build-apk:
+    name: Build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Prepare diagnostic folder
-        shell: bash
-        run: mkdir -p diagnostics out _autobuild
-
-      - name: Find and extract source ZIP files
-        id: extract
+      - name: Find source folder or extract uploaded ZIP
+        id: source
         shell: bash
         run: |
-          set -Eeuo pipefail
-          echo "Repository: $GITHUB_WORKSPACE" | tee diagnostics/discovery.txt
-          echo "ZIP files found:" | tee -a diagnostics/discovery.txt
-          while IFS= read -r -d '' archive; do
-            echo " - $archive" | tee -a diagnostics/discovery.txt
-            base="$(basename "$archive" .zip)"
-            dest="$GITHUB_WORKSPACE/_autobuild/extracted/$base"
-            mkdir -p "$dest"
-            if unzip -oq "$archive" -d "$dest"; then
-              echo "   extracted to: $dest" | tee -a diagnostics/discovery.txt
-            else
-              echo "   WARNING: could not extract $archive" | tee -a diagnostics/discovery.txt
-            fi
-          done < <(find "$GITHUB_WORKSPACE" \
-            -path "$GITHUB_WORKSPACE/.git" -prune -o \
-            -path "$GITHUB_WORKSPACE/_autobuild" -prune -o \
-            -type f -iname '*.zip' -print0)
-          echo "Extraction complete." | tee -a diagnostics/discovery.txt
+          set -euo pipefail
 
-      - name: Locate Android project and Gradle configuration
-        id: locate
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          ROOT="$GITHUB_WORKSPACE"
-          ANDROID_DIR=""
-          # Search all depths, including folders extracted from ZIP archives.
-          while IFS= read -r -d '' settings; do
-            candidate="$(dirname "$settings")"
-            if [[ -f "$candidate/app/build.gradle" || -f "$candidate/app/build.gradle.kts" ]]; then
-              ANDROID_DIR="$candidate"
+          # Prefer an already-extracted project containing package.json and capacitor config.
+          PROJECT="$(find "$GITHUB_WORKSPACE" -type f -name package.json \
+            -not -path '*/node_modules/*' -printf '%h\n' | while read -r d; do
+              if [ -f "$d/capacitor.config.json" ]; then echo "$d"; break; fi
+            done)"
+
+          # If the repository contains only the source ZIP, extract it and search again.
+          if [ -z "${PROJECT:-}" ]; then
+            mkdir -p "$RUNNER_TEMP/source-zip"
+            FOUND_ZIP=""
+            while IFS= read -r -d '' f; do
+              FOUND_ZIP="$f"
               break
-            fi
-          done < <(find "$ROOT" \
-            -path "$ROOT/.git" -prune -o \
-            -path "$ROOT/.gradle" -prune -o \
-            -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
+            done < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -print0)
 
-          if [[ -z "$ANDROID_DIR" ]]; then
-            echo "::error::Không tìm thấy Android project (settings.gradle + app/build.gradle)."
-            find "$ROOT" -maxdepth 7 -type f \( -name settings.gradle -o -name build.gradle -o -name build.gradle.kts \) \
-              > diagnostics/gradle-files-found.txt || true
+            if [ -z "$FOUND_ZIP" ]; then
+              echo "::error::Không tìm thấy package.json/capacitor.config.json hoặc file ZIP source."
+              exit 1
+            fi
+
+            python3 - "$FOUND_ZIP" "$RUNNER_TEMP/source-zip" <<'PY'
+          import sys, zipfile
+          archive, destination = sys.argv[1:]
+          with zipfile.ZipFile(archive) as z:
+              root = destination.rstrip("/") + "/"
+              for item in z.infolist():
+                  target = (root + item.filename).replace("\\", "/")
+                  import os
+                  if not os.path.realpath(target).startswith(os.path.realpath(destination) + os.sep):
+                      raise SystemExit("ZIP chứa đường dẫn không an toàn")
+              z.extractall(destination)
+          PY
+            PROJECT="$(find "$RUNNER_TEMP/source-zip" -type f -name package.json \
+              -not -path '*/node_modules/*' -printf '%h\n' | while read -r d; do
+                if [ -f "$d/capacitor.config.json" ]; then echo "$d"; break; fi
+              done)"
+          fi
+
+          if [ -z "${PROJECT:-}" ]; then
+            echo "::error::ZIP không chứa dự án Capacitor hợp lệ (cần package.json và capacitor.config.json)."
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$ANDROID_DIR")"
-          # For repositories with android/ nested below a web project, PROJECT_DIR is its parent.
-          # If no package.json is there, keep Android root as the project root.
-          [[ -f "$PROJECT_DIR/package.json" ]] || PROJECT_DIR="$ANDROID_DIR"
+          echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "Dự án được chọn: $PROJECT"
+          test -f "$PROJECT/yarn.lock" || test -f "$PROJECT/package-lock.json" || test -f "$PROJECT/package.json"
 
-          echo "ANDROID_DIR=$ANDROID_DIR" >> "$GITHUB_ENV"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "android_dir=$ANDROID_DIR" >> "$GITHUB_OUTPUT"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Android project: $ANDROID_DIR" | tee -a diagnostics/discovery.txt
-          echo "Project root: $PROJECT_DIR" | tee -a diagnostics/discovery.txt
-          find "$ANDROID_DIR" -maxdepth 4 -type f | sort > diagnostics/android-tree.txt
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: ""
 
-          WRAPPER=""
-          if [[ -f "$ANDROID_DIR/gradlew" ]]; then
-            WRAPPER="$ANDROID_DIR/gradlew"
-          elif [[ -f "$PROJECT_DIR/gradlew" ]]; then
-            WRAPPER="$PROJECT_DIR/gradlew"
-          else
-            WRAPPER="$(find "$ANDROID_DIR" -type f -name gradlew -print -quit || true)"
-          fi
-          if [[ -n "$WRAPPER" ]]; then
-            chmod +x "$WRAPPER"
-            echo "GRADLE_CMD=$WRAPPER" >> "$GITHUB_ENV"
-            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
-            echo "Gradle Wrapper: $WRAPPER" | tee -a diagnostics/discovery.txt
-          else
-            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
-            echo "Gradle Wrapper not found; will install Gradle." | tee -a diagnostics/discovery.txt
-          fi
-
-      - name: Set up Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-          cache: gradle
+          java-version: "17"
 
-      - name: Set up Android SDK
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
       - name: Install Android SDK packages
         shell: bash
         run: |
-          set -Eeuo pipefail
-          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          echo "ANDROID_SDK_ROOT=$SDK" | tee diagnostics/android-sdk.txt
+          set -euo pipefail
           yes | sdkmanager --licenses >/dev/null || true
-          # Install common platform/build-tools; project compileSdk is detected when possible.
-          COMPILE_SDK="$(grep -RhoE 'compileSdk(Version)?[ =]+[0-9]+' "$ANDROID_DIR" --include='*.gradle' --include='*.gradle.kts' 2>/dev/null | grep -Eo '[0-9]+' | tail -1 || true)"
-          COMPILE_SDK="${COMPILE_SDK:-34}"
-          sdkmanager "platform-tools" "platforms;android-$COMPILE_SDK" "build-tools;34.0.0" "build-tools;35.0.0" || \
-            sdkmanager "platform-tools" "platforms;android-$COMPILE_SDK" "build-tools;34.0.0"
-          echo "compileSdk requested: $COMPILE_SDK" | tee -a diagnostics/android-sdk.txt
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
 
-      - name: Set up Gradle when Wrapper is missing
-        if: steps.locate.outputs.has_wrapper != 'true'
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: Enable Corepack and prepare Yarn
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: |
+          corepack enable
+          corepack prepare yarn@4.9.1 --activate
+          yarn --version
 
-      - name: Prepare web assets when this is a hybrid app
+      - name: Install all locked JavaScript dependencies
+        working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
-          set -Eeuo pipefail
-          cd "$PROJECT_DIR"
-          if [[ -f package.json ]]; then
-            echo "package.json found: $PROJECT_DIR/package.json" | tee diagnostics/web-build.txt
-            if [[ -f yarn.lock ]]; then
-              corepack enable
-              YARN_VERSION="$(node -p "require('./package.json').packageManager?.match(/yarn@(.+)/)?.[1] || '4.9.1'")"
-              corepack prepare "yarn@$YARN_VERSION" --activate
-              yarn install --immutable || yarn install
-              yarn build
-            elif [[ -f pnpm-lock.yaml ]]; then
-              corepack enable
-              corepack prepare pnpm@latest --activate
-              pnpm install --no-frozen-lockfile
-              pnpm run build
-            elif [[ -f package-lock.json ]]; then
-              npm ci || npm install
-              npm run build
-            else
-              npm install
-              npm run build
-            fi
-
-            # Common Capacitor/Cordova/WebView layout: copy generated web output into Android assets.
-            if [[ -d dist && -d "$ANDROID_DIR/app/src/main/assets/www" ]]; then
-              rm -rf "$ANDROID_DIR/app/src/main/assets/www"
-              mkdir -p "$ANDROID_DIR/app/src/main/assets/www"
-              cp -a dist/. "$ANDROID_DIR/app/src/main/assets/www/"
-            elif [[ -d dist && ! -d "$ANDROID_DIR/app/src/main/assets/www" ]]; then
-              mkdir -p "$ANDROID_DIR/app/src/main/assets/www"
-              cp -a dist/. "$ANDROID_DIR/app/src/main/assets/www/"
-            elif [[ -d build && -d "$ANDROID_DIR/app/src/main/assets/www" ]]; then
-              rm -rf "$ANDROID_DIR/app/src/main/assets/www"
-              mkdir -p "$ANDROID_DIR/app/src/main/assets/www"
-              cp -a build/. "$ANDROID_DIR/app/src/main/assets/www/"
-            fi
+          set -euo pipefail
+          if [ -f yarn.lock ]; then
+            yarn install --immutable
+          elif [ -f package-lock.json ]; then
+            npm ci
           else
-            echo "No package.json at project root; skip web build." | tee diagnostics/web-build.txt
-          fi
-
-      - name: Create debug keystore if missing
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          KEYSTORE="$HOME/.android/debug.keystore"
-          mkdir -p "$(dirname "$KEYSTORE")"
-          if [[ ! -s "$KEYSTORE" ]]; then
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -dname "CN=Android Debug,O=Android,C=US" \
-              -keyalg RSA -keysize 2048 -validity 10000
-          fi
-          echo "Debug keystore ready: $KEYSTORE" | tee diagnostics/keystore.txt
-
-      - name: Build debug APK
-        id: build
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cd "$ANDROID_DIR"
-          if [[ -n "${GRADLE_CMD:-}" ]]; then
-            "$GRADLE_CMD" --version
-            "$GRADLE_CMD" assembleDebug --no-daemon --stacktrace --warning-mode all 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/gradle-build.log"
-          else
-            gradle --version
-            gradle assembleDebug --no-daemon --stacktrace --warning-mode all 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/gradle-build.log"
-          fi
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          find . -type f -path '*/build/outputs/apk/*/*.apk' -exec cp -v {} "$GITHUB_WORKSPACE/out/" \;
-          if ! compgen -G "$GITHUB_WORKSPACE/out/*.apk" > /dev/null; then
-            echo "::error::Build không tạo ra APK."
+            echo "::error::Thiếu yarn.lock/package-lock.json; không thể cài dependency tái lập."
             exit 1
           fi
-          ls -lh "$GITHUB_WORKSPACE/out" | tee "$GITHUB_WORKSPACE/diagnostics/apk-output.txt"
 
-      - name: Upload APK artifact
+      - name: Build web game and local assets
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          if [ -f yarn.lock ]; then yarn build; else npm run build; fi
+          test -f dist/index.html
+
+      - name: Generate Android wrapper and sync Capacitor
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          test -f android/gradlew
+
+      - name: Enforce offline Android permissions
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f scripts/disable-android-network.py ]; then
+            python3 scripts/disable-android-network.py
+          else
+            echo "::error::Thiếu scripts/disable-android-network.py trong source."
+            exit 1
+          fi
+
+      - name: Build debug APK
+        working-directory: ${{ steps.source.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK output
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          mkdir -p build-output
+          cp "$APK" build-output/Bida-3D-Offline-debug.apk
+          sha256sum build-output/Bida-3D-Offline-debug.apk
+
+      - name: Upload installable APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Android-Debug-APK-${{ github.run_number }}
-          path: out/*.apk
+          name: Bida-3D-Offline-APK
+          path: ${{ steps.source.outputs.project_dir }}/build-output/Bida-3D-Offline-debug.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
-      - name: Collect diagnostics on failure
+      - name: Save diagnostics if build fails
         if: failure()
-        shell: bash
-        run: |
-          mkdir -p diagnostics
-          {
-            echo "=== JAVA ==="; java -version 2>&1 || true
-            echo "=== GRADLE ==="; (gradle --version 2>&1 || true)
-            echo "=== SDK ==="; env | sort | grep -E 'ANDROID|JAVA|GRADLE' || true
-            echo "=== DISCOVERED PROJECTS ==="
-            find "$GITHUB_WORKSPACE" -path '*/.git' -prune -o \
-              -type f \( -name settings.gradle -o -name settings.gradle.kts -o -name gradlew -o -name build.gradle -o -name build.gradle.kts \) -print 2>/dev/null || true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bida-3D-Offline-Build-Diagnostics
+          path: |
+            ${{ steps.source.outputs.project_dir }}/android/**/*.log
+            ${{ steps.source.outputs.project_dir }}/android/**/build/reports/**
+            ${{ steps.source.outputs.project_dir }}/android/local.properties
+            ${{ runner.temp }}/source-zip/**
+          if-no-files-found: ignore
+          retention-days: 14
+     -type f \( -name settings.gradle -o -name settings.gradle.kts -o -name gradlew -o -name build.gradle -o -name build.gradle.kts \) -print 2>/dev/null || true
             echo "=== APK OUTPUTS ==="
             find "$GITHUB_WORKSPACE" -type f -name '*.apk' -print 2>/dev/null || true
           } > diagnostics/failure-report.txt
