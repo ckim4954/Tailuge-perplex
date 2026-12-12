@@ -302,6 +302,65 @@ jobs:
           name: bia-3d-offline-debug-apk-${{ github.run_number }}
           path: project/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bia-3d-offline-build-diagnostics-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/npm-install.log
+            ${{ runner.temp }}/game-tests.log
+            ${{ runner.temp }}/web-build.log
+            ${{ runner.temp }}/android-build.log
+            ${{ runner.temp }}/apk-metadata.txt
+            project/android/app/build/reports/**
+            project/android/app/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+
+      - name: Verify offline Android manifest
+        working-directory: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eqi 'uses-permission[^>]+android\.permission\.INTERNET' android/app/src/main/AndroidManifest.xml; then
+            echo "::error::Manifest hiện có quyền INTERNET, trái với cấu hình offline trong README."
+            exit 1
+          fi
+          grep -q 'android:screenOrientation="sensorLandscape"' android/app/src/main/AndroidManifest.xml
+          echo "Manifest confirms offline/no-INTERNET and landscape orientation."
+
+      - name: Build Debug APK
+        working-directory: project/android
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace --console=plain assembleDebug 2>&1 \
+            | tee "$RUNNER_TEMP/android-build.log"
+
+      - name: Verify APK and package metadata
+        working-directory: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" \
+            | tee "$RUNNER_TEMP/apk-metadata.txt"
+          grep -q "package: name='vn.bia3d.offline'" "$RUNNER_TEMP/apk-metadata.txt"
+          echo "APK exists, has package id vn.bia3d.offline, and passed aapt inspection."
+
+      - name: Upload Debug APK
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bia-3d-offline-debug-apk-${{ github.run_number }}
+          path: project/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
           retention-days: 14
 
       - name: Upload build diagnostics
