@@ -30,24 +30,67 @@ jobs:
       KS_PASS_SECRET: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
 
     steps:
-      # ---------- 1. Checkout ----------
       - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
-      # ---------- 2. Java ----------
+      - name: Kiểm tra cấu trúc repository
+        id: paths
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Repository root: $GITHUB_WORKSPACE"
+          echo "Danh sách thư mục:"
+          find "$GITHUB_WORKSPACE" -maxdepth 4 -type d | head -100
+
+          FRONTEND=""
+          APK_DIR=""
+
+          for candidate in \
+            "$GITHUB_WORKSPACE/billiards-cn" \
+            "$GITHUB_WORKSPACE"/*/billiards-cn; do
+            if [ -d "$candidate" ] && [ -d "$candidate/dist" ]; then
+              FRONTEND="$candidate"
+              break
+            fi
+          done
+
+          for candidate in \
+            "$GITHUB_WORKSPACE/billiards-apk" \
+            "$GITHUB_WORKSPACE"/*/billiards-apk; do
+            if [ -d "$candidate" ] && [ -f "$candidate/build-apk.sh" ]; then
+              APK_DIR="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$FRONTEND" ]; then
+            echo "::error::Không tìm thấy thư mục frontend chứa dist/."
+            exit 1
+          fi
+
+          if [ -z "$APK_DIR" ]; then
+            echo "::error::Không tìm thấy thư mục APK chứa build-apk.sh."
+            exit 1
+          fi
+
+          echo "frontend=$FRONTEND" >> "$GITHUB_OUTPUT"
+          echo "apk_dir=$APK_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Frontend: $FRONTEND"
+          echo "APK: $APK_DIR"
+
       - name: Cài JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # ---------- 3. Node.js ----------
       - name: Cài Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      # ---------- 4. Android SDK ----------
       - name: Cài Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -57,37 +100,32 @@ jobs:
         run: |
           set -euo pipefail
 
-          export ANDROID_SDK_ROOT="${ANDROID_HOME}"
-
-          echo "ANDROID_HOME=$ANDROID_HOME"
-
           yes | sdkmanager --licenses >/dev/null || true
 
           sdkmanager --install \
             "platforms;android-34" \
             "build-tools;34.0.0"
 
-          echo "Kiểm tra Android SDK..."
-
           test -d "$ANDROID_HOME/platforms/android-34"
           test -d "$ANDROID_HOME/build-tools/34.0.0"
-          test -x "$ANDROID_HOME/build-tools/34.0.0/aapt2"
 
-          echo "ANDROID SDK READY"
+          echo "Android SDK OK"
 
-      # ---------- 5. System utilities ----------
       - name: Cài tiện ích hệ thống
         run: |
           sudo apt-get update -y
           sudo apt-get install -y zip unzip || true
           sudo apt-get install -y libc++1-18 || sudo apt-get install -y libc++1 || true
 
-      # ---------- 6. Frontend ----------
-      - name: Build frontend (webpack)
+      # ---------- Frontend ----------
+      - name: Build frontend
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.rebuild_frontend }}
-        working-directory: billiards-cn
+        working-directory: ${{ github.workspace }}
+        env:
+          FRONTEND_DIR: ${{ steps.paths.outputs.frontend }}
         run: |
           set -u
+          cd "$FRONTEND_DIR"
 
           mkdir -p /tmp/dist-backup
 
@@ -100,7 +138,7 @@ jobs:
           if npm install --no-audit --no-fund --ignore-scripts && npx webpack --config webpack.config.js; then
             echo "Webpack build thành công."
           else
-            echo "::warning::Webpack lỗi - khôi phục dist có sẵn."
+            echo "::warning::Webpack lỗi - khôi phục dist."
 
             for f in index.js three_core.js three_module.js three_examples.js; do
               if [ -s "/tmp/dist-backup/$f" ]; then
@@ -109,15 +147,16 @@ jobs:
             done
           fi
 
-      # ---------- 7. Kiểm tra frontend ----------
       - name: Kiểm tra dist
-        working-directory: billiards-cn
+        env:
+          FRONTEND_DIR: ${{ steps.paths.outputs.frontend }}
         run: |
-          set -e
+          set -euo pipefail
+          cd "$FRONTEND_DIR"
 
           for f in index.js three_core.js three_module.js three_examples.js menu.html play.html; do
             test -s "dist/$f" || {
-              echo "::error::Thiếu hoặc rỗng: dist/$f"
+              echo "::error::Thiếu hoặc rỗng dist/$f"
               exit 1
             }
           done
@@ -131,56 +170,53 @@ jobs:
 
           n = len(re.findall(r"[\u3400-\u9fff]", s))
           print("Chữ Hán trong dist/index.js:", n)
-
           sys.exit(1 if n else 0)
           PY
 
-      # ---------- 8. Signing key ----------
+      # ---------- Signing ----------
       - name: Chuẩn bị khoá ký
+        env:
+          APK_DIR: ${{ steps.paths.outputs.apk_dir }}
         run: |
           set -euo pipefail
-
-          mkdir -p billiards-apk
+          mkdir -p "$APK_DIR"
 
           if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > billiards-apk/release.keystore
-
-            test -s billiards-apk/release.keystore
+            echo "$KS_B64" | base64 -d > "$APK_DIR/release.keystore"
+            test -s "$APK_DIR/release.keystore"
 
             echo "KS_PASS=${KS_PASS_SECRET:-android}" >> "$GITHUB_ENV"
-
             echo "::notice::Đang dùng khoá ký từ GitHub Secrets."
           else
-            echo "::warning::Chưa có ANDROID_KEYSTORE_BASE64."
+            echo "::warning::Không có keystore secret."
           fi
 
-      # ---------- 9. Build APK ----------
+      # ---------- Build APK ----------
       - name: Build APK
-        working-directory: billiards-apk
+        env:
+          APK_DIR: ${{ steps.paths.outputs.apk_dir }}
         run: |
           set -euo pipefail
 
           export ANDROID_SDK="$ANDROID_HOME"
-          export ANDROID_HOME="$ANDROID_SDK"
-          export ANDROID_SDK_ROOT="$ANDROID_SDK"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
-          echo "ANDROID_SDK=$ANDROID_SDK"
-
-          test -d "$ANDROID_SDK/platforms/android-34"
-          test -d "$ANDROID_SDK/build-tools/34.0.0"
+          cd "$APK_DIR"
 
           java -version
           node --version
 
           bash build-apk.sh 2>&1 | tee build-apk.log
 
-      # ---------- 10. Collect APK ----------
+      # ---------- Collect APK ----------
       - name: Gom APK
-        working-directory: billiards-apk
+        env:
+          APK_DIR: ${{ steps.paths.outputs.apk_dir }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
+          cd "$APK_DIR"
 
+          shopt -s nullglob
           apks=(billiards-cn*.apk)
 
           if [ ${#apks[@]} -lt 1 ]; then
@@ -193,18 +229,18 @@ jobs:
           ver="$(echo "$apk" | sed -nE 's/^billiards-cn-v(.+)\.apk$/\1/p')"
           [ -n "$ver" ] || ver="dev"
 
-          mkdir -p ../out
+          mkdir -p "$GITHUB_WORKSPACE/out"
 
-          cp "$apk" "../out/Billiards-Ultraman-vi-${ver}.apk"
+          cp "$apk" "$GITHUB_WORKSPACE/out/Billiards-Ultraman-vi-${ver}.apk"
 
           echo "APK_NAME=Billiards-Ultraman-vi-${ver}.apk" >> "$GITHUB_ENV"
 
-          ls -lh ../out
-          sha256sum ../out/*.apk
+          ls -lh "$GITHUB_WORKSPACE/out"
+          sha256sum "$GITHUB_WORKSPACE"/out/*.apk
 
-          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "../out/Billiards-Ultraman-vi-${ver}.apk" | head -3 || true
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging \
+            "$GITHUB_WORKSPACE/out/Billiards-Ultraman-vi-${ver}.apk" | head -3 || true
 
-      # ---------- 11. Upload APK ----------
       - name: Tải APK lên Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -213,16 +249,16 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # ---------- 12. Upload logs ----------
       - name: Lưu log build khi có lỗi
         if: ${{ failure() }}
+        env:
+          APK_DIR: ${{ steps.paths.outputs.apk_dir }}
         uses: actions/upload-artifact@v4
         with:
           name: build-log
           path: billiards-apk/build-apk.log
           if-no-files-found: ignore
 
-      # ---------- 13. GitHub Release ----------
       - name: Tạo GitHub Release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         uses: softprops/action-gh-release@v2
