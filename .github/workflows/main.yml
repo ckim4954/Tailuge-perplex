@@ -8,6 +8,9 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write   # để đăng APK lên mục Releases
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -63,6 +66,14 @@ jobs:
           name: bia-luyentap-debug-apk
           path: app/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Đăng APK debug lên Releases (tải thẳng file .apk, không bị bọc zip)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: debug-${{ github.run_number }}
+          name: Bản debug #${{ github.run_number }}
+          prerelease: true
+          files: app/android/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Build APK release (chưa ký)
         if: env.KEYSTORE_BASE64 != ''
