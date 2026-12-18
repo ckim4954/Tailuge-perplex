@@ -1,7 +1,4 @@
 
-# .github/workflows/build-apk.yml
-# Build APK Billiards Ultraman - Vietnamese
-
 name: Build APK
 
 on:
@@ -33,30 +30,34 @@ jobs:
       KS_PASS_SECRET: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
 
     steps:
-      # 1. Checkout
+      # ---------- 1. Checkout ----------
       - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
-      # 2. Java 17
+      # ---------- 2. Java ----------
       - name: Cài JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # 3. Node.js 22
+      # ---------- 3. Node.js ----------
       - name: Cài Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      # 4. Android SDK
+      # ---------- 4. Android SDK ----------
       - name: Cài Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
-      - name: Cài Android Platform 34 và Build Tools
+      - name: Cài Android Platform và Build Tools
         run: |
           set -euo pipefail
+
+          export ANDROID_SDK_ROOT="${ANDROID_HOME}"
 
           echo "ANDROID_HOME=$ANDROID_HOME"
 
@@ -66,19 +67,22 @@ jobs:
             "platforms;android-34" \
             "build-tools;34.0.0"
 
+          echo "Kiểm tra Android SDK..."
+
           test -d "$ANDROID_HOME/platforms/android-34"
           test -d "$ANDROID_HOME/build-tools/34.0.0"
+          test -x "$ANDROID_HOME/build-tools/34.0.0/aapt2"
 
-          echo "Android SDK đã sẵn sàng."
+          echo "ANDROID SDK READY"
 
-      # 5. Tiện ích hệ thống
+      # ---------- 5. System utilities ----------
       - name: Cài tiện ích hệ thống
         run: |
           sudo apt-get update -y
           sudo apt-get install -y zip unzip || true
           sudo apt-get install -y libc++1-18 || sudo apt-get install -y libc++1 || true
 
-      # 6. Build frontend
+      # ---------- 6. Frontend ----------
       - name: Build frontend (webpack)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.rebuild_frontend }}
         working-directory: billiards-cn
@@ -105,7 +109,7 @@ jobs:
             done
           fi
 
-      # 7. Kiểm tra frontend
+      # ---------- 7. Kiểm tra frontend ----------
       - name: Kiểm tra dist
         working-directory: billiards-cn
         run: |
@@ -126,13 +130,12 @@ jobs:
               s = f.read()
 
           n = len(re.findall(r"[\u3400-\u9fff]", s))
-
           print("Chữ Hán trong dist/index.js:", n)
 
           sys.exit(1 if n else 0)
           PY
 
-      # 8. Chuẩn bị khóa ký
+      # ---------- 8. Signing key ----------
       - name: Chuẩn bị khoá ký
         run: |
           set -euo pipefail
@@ -142,26 +145,22 @@ jobs:
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > billiards-apk/release.keystore
 
+            test -s billiards-apk/release.keystore
+
             echo "KS_PASS=${KS_PASS_SECRET:-android}" >> "$GITHUB_ENV"
 
             echo "::notice::Đang dùng khoá ký từ GitHub Secrets."
           else
-            echo "::warning::Không có keystore secret, build-apk.sh sẽ tự xử lý khoá ký."
+            echo "::warning::Chưa có ANDROID_KEYSTORE_BASE64."
           fi
 
-      # 9. Build APK
+      # ---------- 9. Build APK ----------
       - name: Build APK
         working-directory: billiards-apk
         run: |
           set -euo pipefail
 
-          export ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-
-          if [ -z "$ANDROID_SDK" ]; then
-            echo "::error::Không tìm thấy Android SDK."
-            exit 1
-          fi
-
+          export ANDROID_SDK="$ANDROID_HOME"
           export ANDROID_HOME="$ANDROID_SDK"
           export ANDROID_SDK_ROOT="$ANDROID_SDK"
 
@@ -175,7 +174,7 @@ jobs:
 
           bash build-apk.sh 2>&1 | tee build-apk.log
 
-      # 10. Gom APK
+      # ---------- 10. Collect APK ----------
       - name: Gom APK
         working-directory: billiards-apk
         run: |
@@ -205,7 +204,7 @@ jobs:
 
           "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "../out/Billiards-Ultraman-vi-${ver}.apk" | head -3 || true
 
-      # 11. Upload APK
+      # ---------- 11. Upload APK ----------
       - name: Tải APK lên Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -214,7 +213,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 12. Upload log nếu lỗi
+      # ---------- 12. Upload logs ----------
       - name: Lưu log build khi có lỗi
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -223,7 +222,7 @@ jobs:
           path: billiards-apk/build-apk.log
           if-no-files-found: ignore
 
-      # 13. GitHub Release
+      # ---------- 13. GitHub Release ----------
       - name: Tạo GitHub Release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         uses: softprops/action-gh-release@v2
