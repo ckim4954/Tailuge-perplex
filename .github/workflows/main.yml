@@ -1,438 +1,232 @@
-name: Build Bi-a 3D Offline APK
+
+# .github/workflows/build-apk.yml
+# Build APK Billiards Ultraman - Vietnamese
+
+name: Build APK
 
 on:
   workflow_dispatch:
     inputs:
-      zip_file:
-        description: "Đường dẫn file ZIP trong repository; để trống nếu chỉ có một ZIP"
-        required: false
-        type: string
+      rebuild_frontend:
+        description: "Build lại frontend từ src/ bằng webpack"
+        type: boolean
+        default: true
+
   push:
-    paths:
-      - "*.zip"
-      - "**/*.zip"
+    branches: [main, master]
+    tags: ["v*"]
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: bia-3d-offline-${{ github.ref }}
+  group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Test web game and build Android APK
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KS_PASS_SECRET: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 2
+      # 1. Checkout
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
 
-      - name: Select and safely extract ZIP
-        id: source
-        shell: bash
-        env:
-          ZIP_FILE_INPUT: ${{ inputs.zip_file }}
-          EVENT_NAME: ${{ github.event_name }}
-          GITHUB_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          python3 <<'PY'
-          import os
-          import shutil
-          import stat
-          import subprocess
-          import zipfile
-          from pathlib import Path, PurePosixPath
-
-          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
-          requested = os.environ.get("ZIP_FILE_INPUT", "").strip()
-          archive = None
-
-          if requested:
-              candidate = (workspace / requested).resolve()
-              if workspace not in candidate.parents or not candidate.is_file():
-                  raise SystemExit(f"ZIP_FILE không hợp lệ hoặc nằm ngoài repository: {requested}")
-              if candidate.suffix.lower() != ".zip":
-                  raise SystemExit("ZIP_FILE phải có đuôi .zip.")
-              archive = candidate
-          elif os.environ.get("EVENT_NAME") == "push":
-              changed = subprocess.run(
-                  ["git", "diff-tree", "--no-commit-id", "--name-only", "-r",
-                   os.environ["GITHUB_SHA"]],
-                  check=True, capture_output=True, text=True
-              ).stdout.splitlines()
-              changed_zips = [
-                  (workspace / name).resolve()
-                  for name in changed
-                  if name.lower().endswith(".zip")
-                  and (workspace / name).resolve().is_file()
-              ]
-              if len(changed_zips) == 1:
-                  archive = changed_zips[0]
-              elif len(changed_zips) > 1:
-                  raise SystemExit("Commit có nhiều ZIP. Hãy chạy workflow thủ công và nhập zip_file.")
-
-          if archive is None:
-              candidates = [
-                  item for item in workspace.rglob("*")
-                  if item.is_file()
-                  and item.suffix.lower() == ".zip"
-                  and ".git" not in item.parts
-                  and "_zip_source" not in item.parts
-                  and "project" not in item.parts
-              ]
-              if len(candidates) != 1:
-                  print("Cần đúng một ZIP hoặc nhập zip_file khi chạy thủ công.")
-                  for item in candidates:
-                      print(" -", item.relative_to(workspace))
-                  raise SystemExit(1)
-              archive = candidates[0]
-
-          extracted = workspace / "_zip_source"
-          project = workspace / "project"
-          shutil.rmtree(extracted, ignore_errors=True)
-          shutil.rmtree(project, ignore_errors=True)
-          extracted.mkdir(parents=True)
-
-          with zipfile.ZipFile(archive) as zf:
-              corrupt = zf.testzip()
-              if corrupt:
-                  raise SystemExit(f"ZIP hỏng CRC tại entry: {corrupt}")
-              for info in zf.infolist():
-                  raw_name = info.filename.replace("\\", "/")
-                  member = PurePosixPath(raw_name)
-                  if member.is_absolute() or ".." in member.parts:
-                      raise SystemExit(f"Entry ZIP không an toàn: {raw_name}")
-                  target = (extracted / Path(*member.parts)).resolve()
-                  if extracted.resolve() not in target.parents and target != extracted.resolve():
-                      raise SystemExit(f"Entry ZIP thoát khỏi thư mục giải nén: {raw_name}")
-                  if info.is_dir():
-                      target.mkdir(parents=True, exist_ok=True)
-                      continue
-                  if stat.S_ISLNK(info.external_attr >> 16):
-                      raise SystemExit(f"Không hỗ trợ symlink trong ZIP: {raw_name}")
-                  target.parent.mkdir(parents=True, exist_ok=True)
-                  with zf.open(info) as source, target.open("wb") as output:
-                      shutil.copyfileobj(source, output)
-
-          roots = []
-          for current, dirs, files in os.walk(extracted):
-              dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "build", ".gradle"}]
-              current_path = Path(current)
-              if (
-                  "package.json" in files
-                  and "build.mjs" in files
-                  and (current_path / "android/settings.gradle").is_file()
-                  and (current_path / "android/app/build.gradle").is_file()
-              ):
-                  roots.append(current_path)
-
-          if not roots:
-              raise SystemExit(
-                  "ZIP không có cấu trúc game này: cần package.json, build.mjs, "
-                  "android/settings.gradle và android/app/build.gradle."
-              )
-          if len(roots) > 1:
-              raise SystemExit("ZIP chứa nhiều dự án Bi-a 3D phù hợp; không thể tự chọn an toàn.")
-
-          project_root = roots[0]
-          shutil.copytree(
-              project_root,
-              project,
-              ignore=shutil.ignore_patterns(".git", "node_modules", ".gradle", "build")
-          )
-
-          print(f"ZIP nguồn: {archive.relative_to(workspace)}")
-          print(f"Thư mục source: {project.relative_to(workspace)}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"project_dir={project}\n")
-          PY
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
+      # 2. Java 17
+      - name: Cài JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+      # 3. Node.js 22
+      - name: Cài Node.js 22
+        uses: actions/setup-node@v4
         with:
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
-          accept-android-sdk-licenses: "true"
-          log-accepted-android-sdk-licenses: "false"
+          node-version: "22"
 
-      - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: "8.7"
-          cache-provider: basic
+      # 4. Android SDK
+      - name: Cài Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Validate project toolchain and build inputs
-        working-directory: project
-        shell: bash
+      - name: Cài Android Platform 34 và Build Tools
         run: |
           set -euo pipefail
-          test -f package.json
-          test -f build.mjs
-          test -f src/main.ts
-          test -f www/index.html
-          test -f www/style.css
-          test -f android/settings.gradle
-          test -f android/build.gradle
-          test -f android/app/build.gradle
-          test -f android/app/src/main/AndroidManifest.xml
-          test -f android/app/src/main/java/vn/bia3d/MainActivity.java
-          test -d www/sounds
 
-          node --version
-          npm --version
-          java -version
-          gradle --version
+          echo "ANDROID_HOME=$ANDROID_HOME"
 
-          grep -Fq "com.android.application' version '8.5.2'" android/build.gradle
-          grep -Eq 'compileSdk[[:space:]]+34' android/app/build.gradle
-          grep -Eq 'distributionUrl=.*gradle-8\.7-bin\.zip' android/gradle/wrapper/gradle-wrapper.properties
-          grep -Eq 'sourceCompatibility JavaVersion\.VERSION_17' android/app/build.gradle
-          echo "Toolchain source configuration matches the build workflow."
+          yes | sdkmanager --licenses >/dev/null || true
 
-      - name: Install JavaScript dependencies
-        working-directory: project
-        shell: bash
+          sdkmanager --install \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+          test -d "$ANDROID_HOME/platforms/android-34"
+          test -d "$ANDROID_HOME/build-tools/34.0.0"
+
+          echo "Android SDK đã sẵn sàng."
+
+      # 5. Tiện ích hệ thống
+      - name: Cài tiện ích hệ thống
         run: |
-          set -o pipefail
-          npm install --no-audit --no-fund --no-progress 2>&1 \
-            | tee "$RUNNER_TEMP/npm-install.log"
+          sudo apt-get update -y
+          sudo apt-get install -y zip unzip || true
+          sudo apt-get install -y libc++1-18 || sudo apt-get install -y libc++1 || true
 
-      - name: Make bundled tests portable on GitHub runners
-        working-directory: project
-        shell: bash
+      # 6. Build frontend
+      - name: Build frontend (webpack)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.rebuild_frontend }}
+        working-directory: billiards-cn
         run: |
-          set -euo pipefail
-          python3 <<'PY'
-          from pathlib import Path
+          set -u
 
-          files = [
-              Path("test/harness.mjs"),
-              Path("test/physics.test.mjs"),
-          ]
-          old = '"/opt/npm-tools/node_modules/esbuild/lib/main.js"'
-          new = '"esbuild"'
-          for file in files:
-              if not file.is_file():
-                  raise SystemExit(f"Thiếu test file: {file}")
-              text = file.read_text(encoding="utf-8")
-              if old not in text:
-                  raise SystemExit(f"Không thấy import esbuild hard-code như dự kiến trong {file}")
-              file.write_text(text.replace(old, new), encoding="utf-8")
-          print("Đã chuyển test harness sang package esbuild khai báo trong package.json.")
+          mkdir -p /tmp/dist-backup
+
+          for f in index.js three_core.js three_module.js three_examples.js; do
+            if [ -s "dist/$f" ]; then
+              cp "dist/$f" "/tmp/dist-backup/$f"
+            fi
+          done
+
+          if npm install --no-audit --no-fund --ignore-scripts && npx webpack --config webpack.config.js; then
+            echo "Webpack build thành công."
+          else
+            echo "::warning::Webpack lỗi - khôi phục dist có sẵn."
+
+            for f in index.js three_core.js three_module.js three_examples.js; do
+              if [ -s "/tmp/dist-backup/$f" ]; then
+                cp "/tmp/dist-backup/$f" "dist/$f"
+              fi
+            done
+          fi
+
+      # 7. Kiểm tra frontend
+      - name: Kiểm tra dist
+        working-directory: billiards-cn
+        run: |
+          set -e
+
+          for f in index.js three_core.js three_module.js three_examples.js menu.html play.html; do
+            test -s "dist/$f" || {
+              echo "::error::Thiếu hoặc rỗng: dist/$f"
+              exit 1
+            }
+          done
+
+          python3 - <<'PY'
+          import re
+          import sys
+
+          with open("dist/index.js", encoding="utf-8") as f:
+              s = f.read()
+
+          n = len(re.findall(r"[\u3400-\u9fff]", s))
+
+          print("Chữ Hán trong dist/index.js:", n)
+
+          sys.exit(1 if n else 0)
           PY
 
-      - name: Run game logic and physics tests
-        working-directory: project
-        shell: bash
-        run: |
-          set -o pipefail
-          {
-            echo "===== AI match tests ====="
-            npm test
-            echo "===== Practice/edit/snap tests ====="
-            node test/practice.test.mjs
-            echo "===== Physics bundle test ====="
-            node test/physics.test.mjs
-          } 2>&1 | tee "$RUNNER_TEMP/game-tests.log"
-
-      - name: Build web game and package Android assets
-        working-directory: project
-        shell: bash
-        run: |
-          set -o pipefail
-          npm run build:android 2>&1 | tee "$RUNNER_TEMP/web-build.log"
-          test -s www/bundle.js
-          test -s android/app/src/main/assets/www/bundle.js
-          test -s android/app/src/main/assets/www/index.html
-          test -s android/app/src/main/assets/www/style.css
-          test -d android/app/src/main/assets/www/sounds
-          echo "Web bundle and offline Android assets are present."
-
-      - name: Verify offline Android manifest
-        working-directory: project
-        shell: bash
+      # 8. Chuẩn bị khóa ký
+      - name: Chuẩn bị khoá ký
         run: |
           set -euo pipefail
-          if grep -Eqi 'uses-permission[^>]+android\.permission\.INTERNET' android/app/src/main/AndroidManifest.xml; then
-            echo "::error::Manifest hiện có quyền INTERNET, trái với cấu hình offline trong README."
+
+          mkdir -p billiards-apk
+
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > billiards-apk/release.keystore
+
+            echo "KS_PASS=${KS_PASS_SECRET:-android}" >> "$GITHUB_ENV"
+
+            echo "::notice::Đang dùng khoá ký từ GitHub Secrets."
+          else
+            echo "::warning::Không có keystore secret, build-apk.sh sẽ tự xử lý khoá ký."
+          fi
+
+      # 9. Build APK
+      - name: Build APK
+        working-directory: billiards-apk
+        run: |
+          set -euo pipefail
+
+          export ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+
+          if [ -z "$ANDROID_SDK" ]; then
+            echo "::error::Không tìm thấy Android SDK."
             exit 1
           fi
-          grep -q 'android:screenOrientation="sensorLandscape"' android/app/src/main/AndroidManifest.xml
-          echo "Manifest confirms offline/no-INTERNET and landscape orientation."
 
-      - name: Build Debug APK
-        working-directory: project/android
-        shell: bash
-        run: |
-          set -o pipefail
-          gradle --no-daemon --stacktrace --console=plain assembleDebug 2>&1 \
-            | tee "$RUNNER_TEMP/android-build.log"
+          export ANDROID_HOME="$ANDROID_SDK"
+          export ANDROID_SDK_ROOT="$ANDROID_SDK"
 
-      - name: Verify APK and package metadata
-        working-directory: project
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
-          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" \
-            | tee "$RUNNER_TEMP/apk-metadata.txt"
-          grep -q "package: name='vn.bia3d.offline'" "$RUNNER_TEMP/apk-metadata.txt"
-          echo "APK exists, has package id vn.bia3d.offline, and passed aapt inspection."
+          echo "ANDROID_SDK=$ANDROID_SDK"
 
-      - name: Upload Debug APK
-        if: success()
-        uses: actions/upload-artifact@v7
-        with:
-          name: bia-3d-offline-debug-apk-${{ github.run_number }}
-          path: project/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 14
+          test -d "$ANDROID_SDK/platforms/android-34"
+          test -d "$ANDROID_SDK/build-tools/34.0.0"
 
-      - name: Upload build diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: bia-3d-offline-build-diagnostics-${{ github.run_number }}
-          path: |
-            ${{ runner.temp }}/npm-install.log
-            ${{ runner.temp }}/game-tests.log
-            ${{ runner.temp }}/web-build.log
-            ${{ runner.temp }}/android-build.log
-            ${{ runner.temp }}/apk-metadata.txt
-            project/android/app/build/reports/**
-            project/android/app/build/outputs/logs/**
-          if-no-files-found: ignore
-          retention-days: 7
+          java -version
+          node --version
 
+          bash build-apk.sh 2>&1 | tee build-apk.log
 
-      - name: Verify offline Android manifest
-        working-directory: project
-        shell: bash
+      # 10. Gom APK
+      - name: Gom APK
+        working-directory: billiards-apk
         run: |
           set -euo pipefail
-          if grep -Eqi 'uses-permission[^>]+android\.permission\.INTERNET' android/app/src/main/AndroidManifest.xml; then
-            echo "::error::Manifest hiện có quyền INTERNET, trái với cấu hình offline trong README."
+          shopt -s nullglob
+
+          apks=(billiards-cn*.apk)
+
+          if [ ${#apks[@]} -lt 1 ]; then
+            echo "::error::Không tìm thấy APK sau khi build."
             exit 1
           fi
-          grep -q 'android:screenOrientation="sensorLandscape"' android/app/src/main/AndroidManifest.xml
-          echo "Manifest confirms offline/no-INTERNET and landscape orientation."
 
-      - name: Build Debug APK
-        working-directory: project/android
-        shell: bash
-        run: |
-          set -o pipefail
-          gradle --no-daemon --stacktrace --console=plain assembleDebug 2>&1 \
-            | tee "$RUNNER_TEMP/android-build.log"
+          apk="${apks[0]}"
 
-      - name: Verify APK and package metadata
-        working-directory: project
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
-          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" \
-            | tee "$RUNNER_TEMP/apk-metadata.txt"
-          grep -q "package: name='vn.bia3d.offline'" "$RUNNER_TEMP/apk-metadata.txt"
-          echo "APK exists, has package id vn.bia3d.offline, and passed aapt inspection."
+          ver="$(echo "$apk" | sed -nE 's/^billiards-cn-v(.+)\.apk$/\1/p')"
+          [ -n "$ver" ] || ver="dev"
 
-      - name: Upload Debug APK
-        if: success()
-        uses: actions/upload-artifact@v7
+          mkdir -p ../out
+
+          cp "$apk" "../out/Billiards-Ultraman-vi-${ver}.apk"
+
+          echo "APK_NAME=Billiards-Ultraman-vi-${ver}.apk" >> "$GITHUB_ENV"
+
+          ls -lh ../out
+          sha256sum ../out/*.apk
+
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "../out/Billiards-Ultraman-vi-${ver}.apk" | head -3 || true
+
+      # 11. Upload APK
+      - name: Tải APK lên Artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: bia-3d-offline-debug-apk-${{ github.run_number }}
-          path: project/android/app/build/outputs/apk/debug/app-debug.apk
+          name: billiards-vi-apk
+          path: out/*.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
-      - name: Upload build diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v7
+      # 12. Upload log nếu lỗi
+      - name: Lưu log build khi có lỗi
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
         with:
-          name: bia-3d-offline-build-diagnostics-${{ github.run_number }}
-          path: |
-            ${{ runner.temp }}/npm-install.log
-            ${{ runner.temp }}/game-tests.log
-            ${{ runner.temp }}/web-build.log
-            ${{ runner.temp }}/android-build.log
-            ${{ runner.temp }}/apk-metadata.txt
-            project/android/app/build/reports/**
-            project/android/app/build/outputs/logs/**
+          name: build-log
+          path: billiards-apk/build-apk.log
           if-no-files-found: ignore
-          retention-days: 7
 
-
-      - name: Verify offline Android manifest
-        working-directory: project
-        shell: bash
-        run: |
-          set -euo pipefail
-          if grep -Eqi 'uses-permission[^>]+android\.permission\.INTERNET' android/app/src/main/AndroidManifest.xml; then
-            echo "::error::Manifest hiện có quyền INTERNET, trái với cấu hình offline trong README."
-            exit 1
-          fi
-          grep -q 'android:screenOrientation="sensorLandscape"' android/app/src/main/AndroidManifest.xml
-          echo "Manifest confirms offline/no-INTERNET and landscape orientation."
-
-      - name: Build Debug APK
-        working-directory: project/android
-        shell: bash
-        run: |
-          set -o pipefail
-          gradle --no-daemon --stacktrace --console=plain assembleDebug 2>&1 \
-            | tee "$RUNNER_TEMP/android-build.log"
-
-      - name: Verify APK and package metadata
-        working-directory: project
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
-          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" \
-            | tee "$RUNNER_TEMP/apk-metadata.txt"
-          grep -q "package: name='vn.bia3d.offline'" "$RUNNER_TEMP/apk-metadata.txt"
-          echo "APK exists, has package id vn.bia3d.offline, and passed aapt inspection."
-
-      - name: Upload Debug APK
-        if: success()
-        uses: actions/upload-artifact@v7
+      # 13. GitHub Release
+      - name: Tạo GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
         with:
-          name: bia-3d-offline-debug-apk-${{ github.run_number }}
-          path: project/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload build diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: bia-3d-offline-build-diagnostics-${{ github.run_number }}
-          path: |
-            ${{ runner.temp }}/npm-install.log
-            ${{ runner.temp }}/game-tests.log
-            ${{ runner.temp }}/web-build.log
-            ${{ runner.temp }}/android-build.log
-            ${{ runner.temp }}/apk-metadata.txt
-            project/android/app/build/reports/**
-            project/android/app/build/outputs/logs/**
-          if-no-files-found: ignore
-          retention-days: 7
+          files: out/*.apk
+          generate_release_notes: true
