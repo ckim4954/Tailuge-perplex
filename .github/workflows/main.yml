@@ -48,11 +48,28 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           log() { echo "[chuẩn bị] $*"; }
+          # Báo cáo chẩn đoán: cho biết trong repo / file zip thực sự có gì
+          diag_report() {
+            echo "== File ở gốc repo (byte, tên) =="
+            find . -maxdepth 1 -type f -printf '%s  %f\n' 2>/dev/null | head -20
+            for j in "$RUNNER_TEMP"/joined_*.zip; do
+              echo "== Nội dung zip đã nối: $(basename "$j") (25 dòng đầu) =="
+              { unzip -l "$j" 2>&1 | head -25; } || true
+            done
+            echo "== Cây thư mục _source (3 cấp, 40 mục đầu) =="
+            { find _source -maxdepth 3 2>/dev/null | head -40; } || true
+            echo "== File nén / APK tìm thấy trong _source =="
+            { find _source -type f \( -name '*.zip' -o -name '*.7z' -o -name '*.apk' \) 2>/dev/null | head -10; } || true
+          }
           fail() {
-            echo "::error title=Chuẩn bị mã nguồn thất bại::$1"
-            echo "---- Thư mục gốc repo ----"; ls -la
-            echo "---- Cây thư mục (4 cấp, 80 mục đầu) ----"
-            { find . -maxdepth 4 -not -path './.git' -not -path './.git/*' | head -80; } || true
+            local rep; rep="$(diag_report 2>&1 || true)"
+            echo "$rep"
+            {
+              echo "## Chuẩn bị mã nguồn thất bại"; echo ""; echo "$1"; echo ""
+              echo '```'; echo "$rep"; echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            local enc; enc="$(printf '%s\n%s' "$1" "$rep" | head -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=Chuẩn bị mã nguồn thất bại::${enc}"
             exit 1
           }
 
@@ -112,13 +129,12 @@ jobs:
               zip -s 0 "$base.zip" --out "$RUNNER_TEMP/joined_$base.zip" > /dev/null
               extract_any "$RUNNER_TEMP/joined_$base.zip" "_source/$base"; found=1
             done
-            # (d) file nén đơn lẻ (nếu chưa dùng cách nào ở trên)
-            if [ "$found" = 0 ]; then
-              for z in *.zip *.7z *.tar.gz *.tgz *.tar; do
-                log "Giải nén $z ..."
-                extract_any "$z" "_source/$(basename "$z")_x"; found=1
-              done
-            fi
+            # (d) file nén đơn lẻ ở gốc repo (bỏ qua .zip là phần cuối của zip chia kiểu Info-ZIP)
+            for z in *.zip *.7z *.tar.gz *.tgz *.tar; do
+              [ -e "${z%.zip}.z01" ] && continue
+              log "Giải nén $z ..."
+              extract_any "$z" "_source/$(basename "$z")_x"; found=1
+            done
             [ "$found" = 1 ] || fail "Repo không có thư mục mã nguồn và cũng không có file zip/7z nào ở thư mục gốc để giải nén."
 
             # (e) file nén lồng bên trong (zip trong zip) — tối đa 3 vòng
