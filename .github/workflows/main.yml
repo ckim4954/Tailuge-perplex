@@ -1,354 +1,98 @@
-# Đặt file này tại: .github/workflows/build-apk.yml (hoặc dán đè vào file workflow hiện có, ví dụ main.yml)
-#
-# Build APK "Billiards của Ultraman" (bản Việt hoá) bằng GitHub Actions.
-# Repo có thể chứa mã nguồn theo MỘT trong các dạng sau (workflow tự nhận biết):
-#   - thư mục billiards-apk/ + billiards-cn/ ở bất kỳ đâu trong repo
-#   - file zip: xxx.zip
-#   - zip chia nhỏ: xxx.zip.001, xxx.zip.002, ... (7-Zip / ZArchiver / HJSplit) hoặc xxx.z01 + xxx.zip
-#   - 7z, 7z chia nhỏ xxx.7z.001, tar.gz
-#   - zip nằm trong zip (lồng nhau)
-# Nếu lỗi, xem mục "Summary" của lần chạy: lỗi và 60 dòng cuối của log đã được ghi sẵn ở đó.
-name: Build APK
+name: Build Android APK
+
+# Repo chứa 3 file meomeo-billiards.zip.001/.002/.003 ở thư mục gốc.
+# Workflow tự ghép lại, giải nén vào thư mục app/ rồi build APK.
 
 on:
-  workflow_dispatch:
-    inputs:
-      rebuild_frontend:
-        description: "Build lại frontend từ src/ bằng webpack (tắt = dùng dist/ có sẵn trong mã nguồn)"
-        type: boolean
-        default: true
   push:
     branches: [main, master]
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write # chỉ dùng để tạo GitHub Release khi push tag v*
-
-concurrency:
-  group: build-apk-${{ github.ref }}
-  cancel-in-progress: true
+  contents: write   # để đăng APK lên mục Releases
 
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      # Secrets không dùng trực tiếp được trong `if:`, nên đưa qua biến môi trường
-      KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      KS_PASS_SECRET: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-
+      # Chỉ cần khi muốn APK release đã ký (xem README). Để trống = chỉ build APK debug.
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+    defaults:
+      run:
+        working-directory: app
     steps:
-      - name: Lấy mã nguồn
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # ---------- 0. Chuẩn bị mã nguồn (giải nén nếu cần) + dò cấu trúc ----------
-      - name: Chuẩn bị mã nguồn
-        id: layout
+      - name: Ghép các phần zip và giải nén
+        working-directory: .
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          log() { echo "[chuẩn bị] $*"; }
-          # Báo cáo chẩn đoán: cho biết trong repo / file zip thực sự có gì
-          diag_report() {
-            echo "== File ở gốc repo (byte, tên) =="
-            find . -maxdepth 1 -type f -printf '%s  %f\n' 2>/dev/null | head -20
-            for j in "$RUNNER_TEMP"/joined_*.zip; do
-              echo "== Nội dung zip đã nối: $(basename "$j") (25 dòng đầu) =="
-              { unzip -l "$j" 2>&1 | head -25; } || true
-            done
-            echo "== Cây thư mục _source (3 cấp, 40 mục đầu) =="
-            { find _source -maxdepth 3 2>/dev/null | head -40; } || true
-            echo "== File nén / APK tìm thấy trong _source =="
-            { find _source -type f \( -name '*.zip' -o -name '*.7z' -o -name '*.apk' \) 2>/dev/null | head -10; } || true
-          }
-          fail() {
-            local rep; rep="$(diag_report 2>&1 || true)"
-            echo "$rep"
-            {
-              echo "## Chuẩn bị mã nguồn thất bại"; echo ""; echo "$1"; echo ""
-              echo '```'; echo "$rep"; echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            local enc; enc="$(printf '%s\n%s' "$1" "$rep" | head -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
-            echo "::error title=Chuẩn bị mã nguồn thất bại::${enc}"
-            exit 1
-          }
+          set -e
+          ls -la
+          cat meomeo-billiards.zip.[0-9][0-9][0-9] > project.zip
+          unzip -tq project.zip
+          unzip -q project.zip -d app
+          ls app
 
-          # unzip trả mã 1 = chỉ cảnh báo (vẫn giải nén xong); mã >= 2 mới là lỗi thật -> thử 7z
-          unzip_safe() {
-            local rc=0
-            unzip -q -o "$1" -d "$2" || rc=$?
-            if [ "$rc" -gt 1 ]; then
-              log "unzip lỗi (mã $rc) với $1, thử lại bằng 7z..."
-              7z x -y -o"$2" "$1" > /dev/null
-            fi
-          }
-          extract_any() {   # $1 = file nén, $2 = thư mục đích
-            mkdir -p "$2"
-            case "$1" in
-              *.zip) unzip_safe "$1" "$2" ;;
-              *.7z) 7z x -y -o"$2" "$1" > /dev/null ;;
-              *.tar.gz|*.tgz) tar -xzf "$1" -C "$2" ;;
-              *.tar) tar -xf "$1" -C "$2" ;;
-              *) return 1 ;;
-            esac
-          }
-          list_sources() {
-            find . -maxdepth 10 -type f -name build-apk.sh \
-              -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/__MACOSX/*'
-          }
-          have_source() { [ -n "$({ list_sources | head -n1; } || true)" ]; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
 
-          # ---- 0a. Nếu chưa có thư mục mã nguồn: giải nén các file nén ở gốc repo ----
-          if have_source; then
-            log "Repo đã chứa thư mục mã nguồn — bỏ qua giải nén."
-          else
-            log "Chưa thấy thư mục mã nguồn, tìm file nén ở gốc repo..."
-            ls -la
-            command -v 7z > /dev/null 2>&1 || sudo apt-get install -y p7zip-full > /dev/null 2>&1 || true
-            mkdir -p _source
-            found=0
-
-            # (a) zip chia nhỏ *.zip.001, *.zip.002, ... -> nối lại rồi giải nén
-            for first in *.zip.001; do
-              base="${first%.001}"; name="$(basename "$base" .zip)"
-              log "Nối các phần của $base ..."
-              cat "$base".[0-9][0-9][0-9] > "$RUNNER_TEMP/joined_$name.zip"
-              ls -l "$RUNNER_TEMP/joined_$name.zip"
-              extract_any "$RUNNER_TEMP/joined_$name.zip" "_source/$name"; found=1
-            done
-            # (b) 7z chia nhỏ *.7z.001
-            for first in *.7z.001; do
-              name="$(basename "${first%.001}" .7z)"
-              log "Giải nén $first ..."
-              7z x -y -o"_source/$name" "$first" > /dev/null; found=1
-            done
-            # (c) zip chia kiểu Info-ZIP: xxx.z01, xxx.z02 ... + xxx.zip
-            for z01 in *.z01; do
-              base="${z01%.z01}"
-              log "Gộp zip chia nhỏ kiểu Info-ZIP: $base ..."
-              zip -s 0 "$base.zip" --out "$RUNNER_TEMP/joined_$base.zip" > /dev/null
-              extract_any "$RUNNER_TEMP/joined_$base.zip" "_source/$base"; found=1
-            done
-            # (d) file nén đơn lẻ ở gốc repo (bỏ qua .zip là phần cuối của zip chia kiểu Info-ZIP)
-            for z in *.zip *.7z *.tar.gz *.tgz *.tar; do
-              [ -e "${z%.zip}.z01" ] && continue
-              log "Giải nén $z ..."
-              extract_any "$z" "_source/$(basename "$z")_x"; found=1
-            done
-            [ "$found" = 1 ] || fail "Repo không có thư mục mã nguồn và cũng không có file zip/7z nào ở thư mục gốc để giải nén."
-
-            # (e) file nén lồng bên trong (zip trong zip) — tối đa 3 vòng
-            for round in 1 2 3; do
-              have_source && break
-              n=0
-              while IFS= read -r -d '' f; do
-                [ -e "$f.da_giai_nen" ] && continue
-                : > "$f.da_giai_nen"
-                log "Giải nén file lồng bên trong: $f"
-                extract_any "$f" "${f}_x" || true
-                n=$((n+1))
-              done < <(find _source -type f \( -name '*.zip' -o -name '*.7z' -o -name '*.tar.gz' -o -name '*.tgz' \) \
-                         -not -path '*/__MACOSX/*' -print0 | sort -z)
-              [ "$n" -gt 0 ] || break
-            done
-            log "Đã giải nén vào _source/. Nội dung (3 cấp):"
-            { find _source -maxdepth 3 | head -40; } || true
-          fi
-
-          # ---- 0b. Chọn bản mã nguồn: ưu tiên bản có billiards-apk/ + billiards-cn/ cạnh nhau, mới nhất ----
-          best=""; best_t=0
-          while IFS= read -r sh; do
-            apk="$(dirname "$sh")"; cn="$(dirname "$apk")/billiards-cn"
-            if [ -f "$cn/dist/menu.html" ]; then
-              t="$(stat -c %Y "$sh")"
-              log "Ứng viên: $apk (mtime=$t)"
-              if [ "$t" -gt "$best_t" ]; then best_t="$t"; best="$apk|$cn"; fi
-            fi
-          done < <(list_sources)
-
-          if [ -z "$best" ]; then
-            # dự phòng: thư mục frontend không nằm cạnh thư mục APK hoặc đặt tên khác
-            APK_SH="$({ list_sources | head -n1; } || true)"
-            MENU="$({ find . -maxdepth 10 -type f -path '*/dist/menu.html' -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' | head -n1; } || true)"
-            [ -n "$APK_SH" ] || fail "Không thấy build-apk.sh: thư mục billiards-apk/ chưa có trong repo (hoặc trong file zip)."
-            [ -n "$MENU" ]   || fail "Không thấy billiards-cn/dist/menu.html: thư mục billiards-cn/ chưa có trong repo (hoặc trong file zip)."
-            APK_DIR="$(dirname "$APK_SH")"; CN_DIR="$(dirname "$(dirname "$MENU")")"
-          else
-            APK_DIR="${best%%|*}"; CN_DIR="${best##*|}"
-          fi
-          log "Thư mục APK     : $APK_DIR"
-          log "Thư mục frontend: $CN_DIR"
-          log "Số file frontend: $(find "$CN_DIR" -type f -not -path '*/node_modules/*' | wc -l) | Số file APK: $(find "$APK_DIR" -type f | wc -l)"
-
-          # Thiếu những mục này thì build chắc chắn lỗi -> dừng sớm với thông báo rõ
-          for p in "$APK_DIR/AndroidManifest.xml" "$APK_DIR/res" "$APK_DIR/src" "$CN_DIR/dist/index.js"; do
-            [ -e "$p" ] || fail "Mã nguồn thiếu: $p (file zip chưa đủ hoặc không đúng bản mã nguồn)."
-          done
-          # Thiếu những mục này chỉ cảnh báo (script build sẽ tự báo nếu thật sự cần)
-          for p in "$CN_DIR/package.json" "$CN_DIR/webpack.config.js" "$CN_DIR/src/index.ts" "$CN_DIR/package-lock.json" \
-                   "$CN_DIR/dist/three_core.js" "$CN_DIR/dist/three_module.js" "$CN_DIR/dist/three_examples.js" \
-                   "$CN_DIR/tools/publish/make-ota.js" "$APK_DIR/patch_manifest.py" "$APK_DIR/pyzipalign.py" "$APK_DIR/renderstub"; do
-            [ -e "$p" ] || echo "::warning::Không thấy $p (không bắt buộc nếu build vẫn chạy được)."
-          done
-
-          # build-apk.sh yêu cầu thư mục billiards-cn nằm cạnh thư mục APK
-          APK_ABS="$(cd "$APK_DIR" && pwd)"; CN_ABS="$(cd "$CN_DIR" && pwd)"
-          if [ ! -d "$(dirname "$APK_ABS")/billiards-cn" ]; then
-            ln -s "$CN_ABS" "$(dirname "$APK_ABS")/billiards-cn"
-            log "Đã tạo liên kết billiards-cn -> $CN_ABS"
-          fi
-
-          echo "apk_dir=$APK_DIR" >> "$GITHUB_OUTPUT"
-          echo "cn_dir=$CN_DIR" >> "$GITHUB_OUTPUT"
-
-      # ---------- 1. Công cụ build ----------
-      - name: Cài JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: 17
+          cache: gradle
 
-      - name: Cài Node.js 22
-        uses: actions/setup-node@v4
+      - name: Cài thư viện web
+        run: npm ci
+
+      - name: Kiểm thử vật lý
+        run: npm run test:physics
+
+      - name: Build web và chép vào dự án Android
+        run: npm run cap:sync
+
+      - name: Build APK debug
+        working-directory: app/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
         with:
-          node-version: "22"
-
-      - name: Cài Android SDK (platform 34 + build-tools 34.0.0)
-        uses: android-actions/setup-android@v3
-        with:
-          packages: "platforms;android-34 build-tools;34.0.0"
-
-      - name: Cài tiện ích hệ thống
-        run: |
-          sudo apt-get update -y || true
-          sudo apt-get install -y zip unzip || true
-          # libc++: để zipalign chạy (nếu thiếu, build-apk.sh tự chuyển sang pyzipalign)
-          sudo apt-get install -y libc++1-18 || sudo apt-get install -y libc++1 || true
-
-      # ---------- 2. Frontend ----------
-      # dist/ trong mã nguồn đã chứa sẵn bản build đã Việt hoá. Bước này build lại từ src/ cho đồng bộ;
-      # nếu thiếu file / webpack lỗi thì dùng lại dist/ có sẵn (không làm hỏng build).
-      - name: Build frontend (webpack, tuỳ chọn)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.rebuild_frontend }}
-        continue-on-error: true
-        working-directory: ${{ steps.layout.outputs.cn_dir }}
-        run: |
-          if [ ! -f package.json ] || [ ! -f webpack.config.js ] || [ ! -d src ]; then
-            echo "::warning::Thiếu package.json / webpack.config.js / src — bỏ qua webpack, dùng dist/ có sẵn."
-            exit 0
-          fi
-          mkdir -p /tmp/dist-backup
-          for f in index.js three_core.js three_module.js three_examples.js; do
-            [ -f "dist/$f" ] && cp "dist/$f" "/tmp/dist-backup/$f" || true
-          done
-          if npm install --no-audit --no-fund --ignore-scripts && npx webpack --config webpack.config.js; then
-            echo "Webpack build thành công."
-          else
-            echo "::warning::Webpack lỗi — dùng lại dist/ có sẵn trong mã nguồn."
-            for f in index.js three_core.js three_module.js three_examples.js; do
-              [ -f "/tmp/dist-backup/$f" ] && cp "/tmp/dist-backup/$f" "dist/$f" || true
-            done
-          fi
-
-      - name: Kiểm tra dist
-        working-directory: ${{ steps.layout.outputs.cn_dir }}
-        run: |
-          test -s dist/index.js || { echo "::error::Thiếu hoặc rỗng: dist/index.js"; exit 1; }
-          python3 - <<'PY'
-          import re
-          s = open("dist/index.js", encoding="utf-8", errors="replace").read()
-          n = len(re.findall(r"[\u3400-\u9fff]", s))
-          print("Chữ Hán trong dist/index.js:", n)
-          if n:
-              print("::warning::dist/index.js còn %d chữ Hán — có thể đây không phải bản đã Việt hoá." % n)
-          PY
-
-      # ---------- 3. Khoá ký ----------
-      - name: Chuẩn bị khoá ký
-        run: |
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "${{ steps.layout.outputs.apk_dir }}/release.keystore"
-            echo "KS_PASS=${KS_PASS_SECRET:-android}" >> "$GITHUB_ENV"
-            echo "::notice::Đang dùng khoá ký từ GitHub Secrets (chữ ký ổn định giữa các lần build)."
-          else
-            echo "::warning::Chưa đặt secret ANDROID_KEYSTORE_BASE64 — dùng khoá ký có sẵn trong mã nguồn hoặc tự sinh khoá tạm (APK các lần build có thể khác chữ ký)."
-          fi
-
-      # ---------- 4. Build APK ----------
-      - name: Build APK
-        working-directory: ${{ steps.layout.outputs.apk_dir }}
-        run: |
-          set -euo pipefail   # để lỗi của build-apk.sh không bị tee che mất
-          export ANDROID_SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          echo "ANDROID_SDK=$ANDROID_SDK"
-          ls "$ANDROID_SDK/build-tools" "$ANDROID_SDK/platforms" || true
-          java -version 2>&1 | head -1
-          node --version
-          bash build-apk.sh 2>&1 | tee build-apk.log
-
-      - name: Gom APK
-        working-directory: ${{ steps.layout.outputs.apk_dir }}
-        run: |
-          shopt -s nullglob
-          apks=(billiards-cn*.apk)
-          [ ${#apks[@]} -ge 1 ] || { echo "::error::Không tìm thấy file APK sau khi build"; exit 1; }
-          apk="${apks[0]}"
-          ver="$(echo "$apk" | sed -nE 's/^billiards-cn-v(.+)\.apk$/\1/p')"
-          [ -n "$ver" ] || ver="dev"
-          out="$GITHUB_WORKSPACE/out"
-          mkdir -p "$out"
-          cp "$apk" "$out/Billiards-Ultraman-vi-${ver}.apk"
-          ls -l "$out"
-          sha256sum "$out"/*.apk
-          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$out/Billiards-Ultraman-vi-${ver}.apk" | head -3 || true
-
-      - name: Tải APK lên Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: billiards-vi-apk
-          path: out/*.apk
+          name: meomeo-billiards-debug-apk
+          path: app/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 30
 
-      # ---------- 5. Tóm tắt (luôn chạy) — để khỏi phải tải log ----------
-      - name: Tóm tắt kết quả
-        if: ${{ always() }}
-        run: |
-          log_file="$(find . -name build-apk.log -not -path './.git/*' 2>/dev/null | head -n1 || true)"
-          {
-            echo "## Kết quả build APK"
-            echo ""
-            echo "- Trạng thái: **${{ job.status }}**"
-            echo "- Thư mục APK: \`${{ steps.layout.outputs.apk_dir }}\`"
-            echo "- Thư mục frontend: \`${{ steps.layout.outputs.cn_dir }}\`"
-            if ls out/*.apk > /dev/null 2>&1; then
-              echo "- APK: \`$(ls out/*.apk | xargs -n1 basename | tr '\n' ' ')\` — tải ở mục **Artifacts** bên dưới"
-            fi
-            if [ -n "$log_file" ]; then
-              echo ""
-              echo "### 60 dòng cuối của log build-apk.sh"
-              echo '```'
-              tail -n 60 "$log_file" | sed 's/\x1b\[[0-9;]*m//g'
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "${{ job.status }}" != "success" ] && [ -n "$log_file" ]; then
-            msg="$(tail -n 20 "$log_file" | sed 's/\x1b\[[0-9;]*m//g; s/%/%25/g' | awk '{printf "%s%%0A", $0}')"
-            echo "::error title=Build APK lỗi — 20 dòng cuối log::${msg}"
-          fi
-
-      - name: Lưu log build (khi có lỗi)
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: "**/build-apk.log"
-          if-no-files-found: ignore
-
-      # ---------- 6. Release (chỉ khi push tag v*) ----------
-      - name: Tạo GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      - name: Đăng APK debug lên Releases (tải thẳng file .apk, không bị bọc zip)
         uses: softprops/action-gh-release@v2
         with:
-          files: out/*.apk
-          generate_release_notes: true
+          tag_name: debug-${{ github.run_number }}
+          name: Bản debug #${{ github.run_number }}
+          prerelease: true
+          files: app/android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Build APK release (chưa ký)
+        if: env.KEYSTORE_BASE64 != ''
+        working-directory: app/android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Ký APK release
+        if: env.KEYSTORE_BASE64 != ''
+        id: sign
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: app/android/app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.KEYSTORE_BASE64 }}
+          alias: ${{ secrets.KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.KEYSTORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+
+      - uses: actions/upload-artifact@v4
+        if: env.KEYSTORE_BASE64 != ''
+        with:
+          name: meomeo-billiards-release-apk
+          path: ${{ steps.sign.outputs.signedReleaseFile }}
