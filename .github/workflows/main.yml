@@ -1,7 +1,7 @@
 # Đặt file này tại: .github/workflows/build-apk.yml (hoặc thay nội dung file workflow hiện có, ví dụ main.yml)
 # Build APK Billiards của Ultraman (bản Việt hoá) bằng GitHub Actions.
-# Workflow tự dò thư mục billiards-apk/ và billiards-cn/ ở bất kỳ vị trí nào trong repo
-# và in hướng dẫn chi tiết nếu repo thiếu file.
+# Workflow tự dò thư mục billiards-apk/ và billiards-cn/ ở bất kỳ vị trí nào trong repo.
+# Nếu repo chỉ chứa file zip (kể cả zip chia nhỏ .zip.001/.002/...), workflow tự nối + giải nén rồi build.
 name: Build APK
 
 on:
@@ -35,6 +35,61 @@ jobs:
       - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
+      # ---------- 0a. Giải nén mã nguồn nếu repo chỉ chứa file zip ----------
+      # Hỗ trợ: *.zip, *.zip.001 + .002 ... (7-Zip / HJSplit), *.z01 + *.zip (Info-ZIP), *.7z, *.7z.001
+      - name: Giải nén mã nguồn (nếu repo chỉ chứa file zip / zip chia nhỏ)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [ -n "$(find . -path ./.git -prune -o -type f -name build-apk.sh -print -quit)" ]; then
+            echo "Repo đã chứa mã nguồn dạng thư mục — bỏ qua bước giải nén."
+            exit 0
+          fi
+          echo "Không thấy thư mục mã nguồn, tìm file nén ở gốc repo..."
+          ls -la
+          command -v 7z >/dev/null 2>&1 || sudo apt-get install -y p7zip-full >/dev/null 2>&1 || true
+          mkdir -p _source
+          done_any=0
+
+          # (a) zip bị chia thành các phần *.zip.001, *.zip.002, ... -> nối lại rồi giải nén
+          for first in *.zip.001; do
+            base="${first%.001}"
+            echo "Nối các phần của $base ..."
+            cat "$base".[0-9][0-9][0-9] > "$RUNNER_TEMP/joined.zip"
+            ls -l "$RUNNER_TEMP/joined.zip"
+            unzip -q -o "$RUNNER_TEMP/joined.zip" -d _source || 7z x -y -o_source "$RUNNER_TEMP/joined.zip"
+            done_any=1
+          done
+
+          # (b) 7z chia nhỏ *.7z.001
+          for first in *.7z.001; do
+            echo "Giải nén $first ..."
+            7z x -y -o_source "$first"
+            done_any=1
+          done
+
+          # (c) zip chia kiểu Info-ZIP: file.z01, file.z02, ... + file.zip
+          for z01 in *.z01; do
+            base="${z01%.z01}"
+            echo "Gộp zip chia nhỏ kiểu Info-ZIP: $base ..."
+            zip -s 0 "$base.zip" --out "$RUNNER_TEMP/joined.zip"
+            unzip -q -o "$RUNNER_TEMP/joined.zip" -d _source
+            done_any=1
+          done
+
+          # (d) zip / 7z đơn lẻ (bỏ qua zip đã dùng ở bước (c))
+          if [ "$done_any" = 0 ]; then
+            for z in *.zip; do echo "Giải nén $z ..."; unzip -q -o "$z" -d _source; done_any=1; done
+            for z in *.7z; do echo "Giải nén $z ..."; 7z x -y -o_source "$z"; done_any=1; done
+          fi
+
+          if [ "$done_any" = 0 ]; then
+            echo "::error::Repo không có thư mục mã nguồn và cũng không có file zip/7z nào ở gốc để giải nén."
+            exit 1
+          fi
+          echo "Đã giải nén vào _source/. Nội dung cấp 1-3:"
+          find _source -maxdepth 3 | head -40
+
       # ---------- 0. Kiểm tra cấu trúc repo ----------
       - name: Kiểm tra cấu trúc repo
         id: layout
@@ -43,20 +98,22 @@ jobs:
           fail() {
             echo "::error::$1"
             echo "---- Thư mục gốc repo ----"; ls -la
-            echo "---- 80 file đầu tiên git đang theo dõi ----"; git ls-files | head -80 || true
+            echo "---- Cây thư mục (tối đa 4 cấp, 80 mục đầu) ----"
+            { find . -maxdepth 4 -not -path './.git' -not -path './.git/*' | head -80; } || true
             exit 1
           }
-          echo "Số file trong repo: $(git ls-files | wc -l)"
+          echo "Số file git theo dõi: $(git ls-files | wc -l)"
 
-          APK_SH="$(find . -maxdepth 5 -type f -name build-apk.sh -not -path '*/node_modules/*' | head -n1 || true)"
-          MENU="$(find . -maxdepth 5 -type f -path '*/dist/menu.html' -not -path '*/node_modules/*' | head -n1 || true)"
-          [ -n "$APK_SH" ] || fail "Không thấy build-apk.sh: thư mục billiards-apk/ chưa được đưa lên repo."
-          [ -n "$MENU" ]   || fail "Không thấy billiards-cn/dist/menu.html: thư mục billiards-cn/ chưa được đưa lên repo."
+          APK_SH="$(find . -maxdepth 8 -type f -name build-apk.sh -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' | head -n1 || true)"
+          MENU="$(find . -maxdepth 8 -type f -path '*/dist/menu.html' -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' | head -n1 || true)"
+          [ -n "$APK_SH" ] || fail "Không thấy build-apk.sh: thư mục billiards-apk/ chưa có trong repo (hoặc trong file zip)."
+          [ -n "$MENU" ]   || fail "Không thấy billiards-cn/dist/menu.html: thư mục billiards-cn/ chưa có trong repo (hoặc trong file zip)."
 
           APK_DIR="$(dirname "$APK_SH")"
           CN_DIR="$(dirname "$(dirname "$MENU")")"
           echo "Thư mục APK     : $APK_DIR"
           echo "Thư mục frontend: $CN_DIR"
+          echo "Số file frontend: $(find "$CN_DIR" -type f -not -path '*/node_modules/*' | wc -l) | Số file APK: $(find "$APK_DIR" -type f | wc -l)"
 
           for p in \
             "$CN_DIR/package.json" "$CN_DIR/webpack.config.js" "$CN_DIR/src/index.ts" \
@@ -64,7 +121,7 @@ jobs:
             "$CN_DIR/tools/publish/make-ota.js" \
             "$APK_DIR/AndroidManifest.xml" "$APK_DIR/res" "$APK_DIR/src" "$APK_DIR/renderstub" \
             "$APK_DIR/patch_manifest.py" "$APK_DIR/pyzipalign.py"; do
-            [ -e "$p" ] || fail "Repo thiếu: $p. Có vẻ bạn upload chưa đủ file (giao diện web của GitHub chỉ cho tối đa 100 file mỗi lần). Hãy đưa mã nguồn lên bằng git push hoặc GitHub Desktop."
+            [ -e "$p" ] || fail "Repo thiếu: $p. Có vẻ mã nguồn/file zip chưa đủ. Hãy dùng đúng file billiards-vi-source.zip (hoặc đưa mã nguồn lên bằng git push / GitHub Desktop)."
           done
           [ -f "$CN_DIR/package-lock.json" ] || echo "::warning::Không có package-lock.json trong $CN_DIR — vẫn build được (npm install), chỉ chậm hơn và phiên bản thư viện có thể khác."
 
